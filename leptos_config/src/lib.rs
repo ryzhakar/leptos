@@ -4,7 +4,6 @@ pub mod errors;
 
 use crate::errors::LeptosConfigError;
 use config::{Case, Config, File, FileFormat};
-use regex::Regex;
 use std::{
     env::VarError, fs, net::SocketAddr, path::Path, str::FromStr, sync::Arc,
 };
@@ -366,30 +365,77 @@ impl TryFrom<String> for ReloadWSProtocol {
     }
 }
 
+/// Finds the byte offset of a line that starts with the given `header`.
+///
+/// Equivalent to `Regex::new(format!("(?m)^{header}")).find(text).map(|m| m.start())`
+/// but without pulling in the `regex` crate.
+fn find_line_start(text: &str, header: &str) -> Option<usize> {
+    for (offset, line) in LineOffsets::new(text) {
+        if line.starts_with(header) {
+            return Some(offset);
+        }
+    }
+    None
+}
+
+/// Iterator yielding `(byte_offset, line_content)` pairs.
+struct LineOffsets<'a> {
+    remaining: &'a str,
+    offset: usize,
+}
+
+impl<'a> LineOffsets<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            remaining: text,
+            offset: 0,
+        }
+    }
+}
+
+impl<'a> Iterator for LineOffsets<'a> {
+    type Item = (usize, &'a str);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining.is_empty() {
+            return None;
+        }
+        let start = self.offset;
+        match self.remaining.find('\n') {
+            Some(pos) => {
+                let line = &self.remaining[..pos];
+                self.remaining = &self.remaining[pos + 1..];
+                self.offset += pos + 1;
+                Some((start, line))
+            }
+            None => {
+                let line = self.remaining;
+                self.remaining = "";
+                Some((start, line))
+            }
+        }
+    }
+}
+
 /// Loads [LeptosOptions] from a Cargo.toml text content with layered overrides.
 /// If an env var is specified, like `LEPTOS_ENV`, it will override a setting in the file.
 pub fn get_config_from_str(
     text: &str,
 ) -> Result<LeptosOptions, LeptosConfigError> {
-    let re: Regex = Regex::new(r"(?m)^\[package.metadata.leptos\]").unwrap();
-    let re_workspace: Regex =
-        Regex::new(r"(?m)^\[\[workspace.metadata.leptos\]\]").unwrap();
+    const PACKAGE_HEADER: &str = "[package.metadata.leptos]";
+    const WORKSPACE_HEADER: &str = "[[workspace.metadata.leptos]]";
 
     let metadata_name;
     let start;
-    match re.find(text) {
-        Some(found) => {
-            metadata_name = "[package.metadata.leptos]";
-            start = found.start();
-        }
-        None => match re_workspace.find(text) {
-            Some(found) => {
-                metadata_name = "[[workspace.metadata.leptos]]";
-                start = found.start();
-            }
-            None => return Err(LeptosConfigError::ConfigSectionNotFound),
-        },
-    };
+    if let Some(offset) = find_line_start(text, PACKAGE_HEADER) {
+        metadata_name = PACKAGE_HEADER;
+        start = offset;
+    } else if let Some(offset) = find_line_start(text, WORKSPACE_HEADER) {
+        metadata_name = WORKSPACE_HEADER;
+        start = offset;
+    } else {
+        return Err(LeptosConfigError::ConfigSectionNotFound);
+    }
 
     // so that serde error messages have right line number
     let newlines = text[..start].matches('\n').count();
